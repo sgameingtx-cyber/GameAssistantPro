@@ -1,0 +1,1128 @@
+name: Build Universal APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Game Assistant Pro source files
+        run: |
+          cat << 'GA_EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GA_EOF
+          cat << 'GA_EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          GA_EOF
+          cat << 'GA_EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameAssistantPro"
+          include(":app")
+          GA_EOF
+          mkdir -p app
+          cat << 'GA_EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          
+          android {
+              namespace = "com.gameassistant.pro"
+              compileSdk = 34
+          
+              defaultConfig {
+                  applicationId = "com.gameassistant.pro"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0.0"
+          
+                  // Universal APK: supports all ABIs (Samsung arm64-v8a, older armeabi-v7a, emulators x86/x86_64)
+                  ndk {
+                      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+                  }
+              }
+          
+              buildTypes {
+                  debug {
+                      isDebuggable = true
+                  }
+                  release {
+                      isMinifyEnabled = false
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                  }
+              }
+          
+              // Ensure a single universal APK is produced rather than ABI splits
+              splits {
+                  abi {
+                      isEnable = false
+                  }
+              }
+          
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+          }
+          GA_EOF
+          mkdir -p app
+          cat << 'GA_EOF' > app/proguard-rules.pro
+          # Keep overlay classes
+          -keep class com.gameassistant.pro.** { *; }
+          GA_EOF
+          mkdir -p app/src/main
+          cat << 'GA_EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+          
+              <!-- Floating sidebar & EM/Aim crosshair overlay -->
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <!-- Keep assistant alive while gaming -->
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <!-- Commands Mode: DND toggle & brightness lock -->
+              <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+              <uses-permission android:name="android.permission.WRITE_SETTINGS"
+                  tools:ignore="ProtectedPermissions" />
+              <!-- Keep screen awake while gaming -->
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+          
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.GameAssistantPro">
+          
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+          
+                  <service
+                      android:name=".OverlayService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Floating game assistant overlay with quick commands and crosshair" />
+                  </service>
+              </application>
+          </manifest>
+          GA_EOF
+          mkdir -p app/src/main/java/com/gameassistant/pro
+          cat << 'GA_EOF' > app/src/main/java/com/gameassistant/pro/CrosshairView.kt
+          package com.gameassistant.pro
+          
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.View
+          
+          class CrosshairView(context: Context) : View(context) {
+          
+              var styleIndex: Int = 0 // 0 = Cross, 1 = Dot, 2 = Circle
+              var crosshairSize: Float = 28f
+              var crosshairColor: Int = Color.parseColor("#00E676")
+          
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  strokeWidth = 4f
+                  style = Paint.Style.STROKE
+                  strokeCap = Paint.Cap.ROUND
+              }
+          
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val s = crosshairSize
+          
+                  paint.color = crosshairColor
+                  when (styleIndex) {
+                      0 -> { // Tactical Cross
+                          paint.style = Paint.Style.STROKE
+                          val gap = s * 0.25f
+                          canvas.drawLine(cx - s, cy, cx - gap, cy, paint)
+                          canvas.drawLine(cx + gap, cy, cx + s, cy, paint)
+                          canvas.drawLine(cx, cy - s, cx, cy - gap, paint)
+                          canvas.drawLine(cx, cy + gap, cx, cy + s, paint)
+                          paint.style = Paint.Style.FILL
+                          canvas.drawCircle(cx, cy, 3f, paint)
+                      }
+                      1 -> { // Precision Dot
+                          paint.style = Paint.Style.FILL
+                          canvas.drawCircle(cx, cy, (s * 0.22f).coerceAtLeast(5f), paint)
+                      }
+                      2 -> { // Circle Reticle
+                          paint.style = Paint.Style.STROKE
+                          canvas.drawCircle(cx, cy, s * 0.8f, paint)
+                          paint.style = Paint.Style.FILL
+                          canvas.drawCircle(cx, cy, 3.5f, paint)
+                      }
+                  }
+              }
+          }
+          GA_EOF
+          mkdir -p app/src/main/java/com/gameassistant/pro
+          cat << 'GA_EOF' > app/src/main/java/com/gameassistant/pro/MainActivity.kt
+          package com.gameassistant.pro
+          
+          import android.app.ActivityManager
+          import android.app.NotificationManager
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          
+          class MainActivity : AppCompatActivity() {
+          
+              private lateinit var tvStats: TextView
+              private lateinit var tvPermissionStatus: TextView
+          
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+          
+                  tvStats = findViewById(R.id.tvStats)
+                  tvPermissionStatus = findViewById(R.id.tvPermissionStatus)
+          
+                  findViewById<Button>(R.id.btnStartOverlay).setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "First allow 'Display over other apps'", Toast.LENGTH_LONG).show()
+                          openOverlayPermission()
+                          return@setOnClickListener
+                      }
+                      val intent = Intent(this, OverlayService::class.java)
+                      ContextCompat.startForegroundService(this, intent)
+                      Toast.makeText(this, "Game Assistant started! Swipe the cyan bar on the left edge.", Toast.LENGTH_LONG).show()
+                  }
+          
+                  findViewById<Button>(R.id.btnStopOverlay).setOnClickListener {
+                      stopService(Intent(this, OverlayService::class.java))
+                      Toast.makeText(this, "Game Assistant stopped", Toast.LENGTH_SHORT).show()
+                  }
+          
+                  findViewById<Button>(R.id.btnPermOverlay).setOnClickListener { openOverlayPermission() }
+          
+                  findViewById<Button>(R.id.btnPermDnd).setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                  }
+          
+                  findViewById<Button>(R.id.btnPermWriteSettings).setOnClickListener {
+                      val intent = Intent(
+                          Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                          Uri.parse("package:$packageName")
+                      )
+                      startActivity(intent)
+                  }
+          
+                  val seekSize = findViewById<SeekBar>(R.id.seekCrosshairSize)
+                  val prefs = getSharedPreferences("ga_prefs", MODE_PRIVATE)
+                  seekSize.progress = prefs.getFloat("size", 28f).toInt()
+                  seekSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                          val size = progress.coerceAtLeast(10).toFloat()
+                          prefs.edit().putFloat("size", size).apply()
+                          updateCrosshair(size = size)
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+          
+                  findViewById<Button>(R.id.btnStyleCross).setOnClickListener { updateCrosshair(style = 0) }
+                  findViewById<Button>(R.id.btnStyleDot).setOnClickListener { updateCrosshair(style = 1) }
+                  findViewById<Button>(R.id.btnStyleCircle).setOnClickListener { updateCrosshair(style = 2) }
+          
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+              }
+          
+              override fun onResume() {
+                  super.onResume()
+                  refreshStatus()
+              }
+          
+              private fun openOverlayPermission() {
+                  val intent = Intent(
+                      Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                      Uri.parse("package:$packageName")
+                  )
+                  startActivity(intent)
+              }
+          
+              private fun updateCrosshair(style: Int? = null, size: Float? = null) {
+                  val intent = Intent(this, OverlayService::class.java)
+                  style?.let { intent.putExtra("crosshair_style", it) }
+                  size?.let { intent.putExtra("crosshair_size", it) }
+                  if (Settings.canDrawOverlays(this)) {
+                      ContextCompat.startForegroundService(this, intent)
+                  }
+              }
+          
+              private fun refreshStatus() {
+                  val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+                  val mi = ActivityManager.MemoryInfo()
+                  am.getMemoryInfo(mi)
+                  val availMb = mi.availMem / (1024 * 1024)
+                  val totalMb = mi.totalMem / (1024 * 1024)
+                  tvStats.text = "RAM Free: ${availMb} MB / ${totalMb} MB"
+          
+                  val overlayOk = if (Settings.canDrawOverlays(this)) "✓ Granted" else "✗ Missing"
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  val dndOk = if (nm.isNotificationPolicyAccessGranted) "✓ Granted" else "✗ Optional"
+                  val brightOk = if (Settings.System.canWrite(this)) "✓ Granted" else "✗ Optional"
+                  tvPermissionStatus.text = "Overlay: $overlayOk  |  DND: $dndOk  |  Brightness: $brightOk"
+              }
+          }
+          GA_EOF
+          mkdir -p app/src/main/java/com/gameassistant/pro
+          cat << 'GA_EOF' > app/src/main/java/com/gameassistant/pro/OverlayService.kt
+          package com.gameassistant.pro
+          
+          import android.app.ActivityManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.LayoutInflater
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.core.app.NotificationCompat
+          
+          class OverlayService : Service() {
+          
+              private lateinit var windowManager: WindowManager
+              private lateinit var sidebarView: View
+              private lateinit var sidebarParams: WindowManager.LayoutParams
+              private var crosshairView: CrosshairView? = null
+              private var isAimEnabled = false
+              private var isDndOn = false
+              private var isMaxBright = false
+              private var perfModeIndex = 1 // 0=Balanced, 1=Pro Gamer, 2=Low Power
+              private var batteryPct = 0
+              private var batteryTempC = 0f
+          
+              private val perfModes = listOf("BALANCED", "PRO GAMER", "LOW POWER")
+              private val aimColors = listOf(
+                  Color.parseColor("#00E676"),
+                  Color.parseColor("#00E5FF"),
+                  Color.parseColor("#FF5252")
+              )
+          
+              private val handler = Handler(Looper.getMainLooper())
+              private val statsRunnable = object : Runnable {
+                  override fun run() {
+                      updateStats()
+                      handler.postDelayed(this, 2500)
+                  }
+              }
+          
+              private val batteryReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context?, intent: Intent?) {
+                      intent ?: return
+                      val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                      val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                      batteryPct = if (scale > 0) (level * 100) / scale else 0
+                      batteryTempC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+                  }
+              }
+          
+              override fun onBind(intent: Intent?): IBinder? = null
+          
+              override fun onCreate() {
+                  super.onCreate()
+                  windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  startForeground(101, createNotification())
+                  registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  setupSidebar()
+                  handler.post(statsRunnable)
+              }
+          
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  intent?.let {
+                      if (it.hasExtra("crosshair_style")) {
+                          val style = it.getIntExtra("crosshair_style", 0)
+                          getSharedPreferences("ga_prefs", MODE_PRIVATE)
+                              .edit().putInt("style", style).apply()
+                          crosshairView?.let { v ->
+                              v.styleIndex = style
+                              v.invalidate()
+                          }
+                      }
+                      if (it.hasExtra("crosshair_size")) {
+                          val size = it.getFloatExtra("crosshair_size", 28f)
+                          getSharedPreferences("ga_prefs", MODE_PRIVATE)
+                              .edit().putFloat("size", size).apply()
+                          crosshairView?.let { v ->
+                              v.crosshairSize = size
+                              v.invalidate()
+                          }
+                      }
+                  }
+                  return START_STICKY
+              }
+          
+              private fun createNotification(): Notification {
+                  val channelId = "game_assistant_overlay"
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          channelId,
+                          getString(R.string.overlay_channel_name),
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                          .createNotificationChannel(channel)
+                  }
+                  return NotificationCompat.Builder(this, channelId)
+                      .setContentTitle("Game Assistant Pro")
+                      .setContentText("Floating sidebar active")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setOngoing(true)
+                      .build()
+              }
+          
+              private fun setupSidebar() {
+                  sidebarView = LayoutInflater.from(this).inflate(R.layout.overlay_sidebar, null)
+                  val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+          
+                  sidebarParams = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 0
+                      y = 260
+                  }
+          
+                  val edgeHandle = sidebarView.findViewById<View>(R.id.edgeHandle)
+                  val panel = sidebarView.findViewById<LinearLayout>(R.id.panelContainer)
+                  val btnClose = sidebarView.findViewById<TextView>(R.id.btnClosePanel)
+                  val btnPerfMode = sidebarView.findViewById<TextView>(R.id.btnPerfMode)
+                  val btnToggleDnd = sidebarView.findViewById<TextView>(R.id.btnToggleDnd)
+                  val btnToggleBright = sidebarView.findViewById<TextView>(R.id.btnToggleBright)
+                  val btnToggleAim = sidebarView.findViewById<TextView>(R.id.btnToggleAim)
+                  val btnCycleAimStyle = sidebarView.findViewById<TextView>(R.id.btnCycleAimStyle)
+                  val btnQuickCommand = sidebarView.findViewById<TextView>(R.id.btnQuickCommand)
+                  val btnExit = sidebarView.findViewById<TextView>(R.id.btnExitOverlay)
+          
+                  // Tap handle to expand, drag vertically along screen edge
+                  edgeHandle.setOnTouchListener(object : View.OnTouchListener {
+                      var initialY = 0
+                      var initialTouchY = 0f
+                      var moved = false
+                      override fun onTouch(v: View?, event: MotionEvent): Boolean {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  initialY = sidebarParams.y
+                                  initialTouchY = event.rawY
+                                  moved = false
+                                  return true
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dy = (event.rawY - initialTouchY).toInt()
+                                  if (kotlin.math.abs(dy) > 12) moved = true
+                                  sidebarParams.y = (initialY + dy).coerceAtLeast(40)
+                                  windowManager.updateViewLayout(sidebarView, sidebarParams)
+                                  return true
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  if (!moved) {
+                                      panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                                      updateStats()
+                                  }
+                                  return true
+                              }
+                          }
+                          return false
+                      }
+                  })
+          
+                  btnClose.setOnClickListener { panel.visibility = View.GONE }
+          
+                  btnPerfMode.setOnClickListener {
+                      perfModeIndex = (perfModeIndex + 1) % perfModes.size
+                      btnPerfMode.text = "MODE: ${perfModes[perfModeIndex]}"
+                      Toast.makeText(this, "Game mode: ${perfModes[perfModeIndex]}", Toast.LENGTH_SHORT).show()
+                  }
+          
+                  btnToggleDnd.setOnClickListener {
+                      val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                      if (nm.isNotificationPolicyAccessGranted) {
+                          isDndOn = !isDndOn
+                          nm.setInterruptionFilter(
+                              if (isDndOn) NotificationManager.INTERRUPTION_FILTER_NONE
+                              else NotificationManager.INTERRUPTION_FILTER_ALL
+                          )
+                          btnToggleDnd.text = if (isDndOn) "DND: ON" else "DND: OFF"
+                      } else {
+                          Toast.makeText(this, "Grant DND permission in app", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+          
+                  btnToggleBright.setOnClickListener {
+                      if (Settings.System.canWrite(this)) {
+                          isMaxBright = !isMaxBright
+                          Settings.System.putInt(
+                              contentResolver,
+                              Settings.System.SCREEN_BRIGHTNESS_MODE,
+                              Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                          )
+                          Settings.System.putInt(
+                              contentResolver,
+                              Settings.System.SCREEN_BRIGHTNESS,
+                              if (isMaxBright) 255 else 120
+                          )
+                          btnToggleBright.text = if (isMaxBright) "MAX BR ✓" else "MAX BR"
+                      } else {
+                          Toast.makeText(this, "Grant Brightness permission in app", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+          
+                  btnToggleAim.setOnClickListener {
+                      isAimEnabled = !isAimEnabled
+                      btnToggleAim.text = if (isAimEnabled) "AIM: ON" else "AIM: OFF"
+                      if (isAimEnabled) showCrosshair() else hideCrosshair()
+                  }
+          
+                  btnCycleAimStyle.setOnClickListener {
+                      val prefs = getSharedPreferences("ga_prefs", MODE_PRIVATE)
+                      val nextStyle = (prefs.getInt("style", 0) + 1) % 3
+                      val nextColor = aimColors[nextStyle]
+                      prefs.edit().putInt("style", nextStyle).apply()
+                      crosshairView?.let {
+                          it.styleIndex = nextStyle
+                          it.crosshairColor = nextColor
+                          it.invalidate()
+                      }
+                      val names = listOf("Cross", "Dot", "Circle")
+                      Toast.makeText(this, "Aim style: ${names[nextStyle]}", Toast.LENGTH_SHORT).show()
+                  }
+          
+                  btnQuickCommand.setOnClickListener {
+                      // Commands Mode quick action: run GC, enable DND if permitted, notify user
+                      System.gc()
+                      val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                      if (nm.isNotificationPolicyAccessGranted && !isDndOn) {
+                          isDndOn = true
+                          nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE)
+                          btnToggleDnd.text = "DND: ON"
+                      }
+                      updateStats()
+                      Toast.makeText(this, "Commands Mode: Boost & DND applied", Toast.LENGTH_SHORT).show()
+                  }
+          
+                  btnExit.setOnClickListener { stopSelf() }
+          
+                  windowManager.addView(sidebarView, sidebarParams)
+              }
+          
+              private fun showCrosshair() {
+                  if (crosshairView != null) return
+                  val prefs = getSharedPreferences("ga_prefs", MODE_PRIVATE)
+                  val style = prefs.getInt("style", 0)
+                  val size = prefs.getFloat("size", 28f)
+                  crosshairView = CrosshairView(this).apply {
+                      styleIndex = style
+                      crosshairSize = size
+                      crosshairColor = aimColors[style % aimColors.size]
+                  }
+          
+                  val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+          
+                  val params = WindowManager.LayoutParams(
+                      200,
+                      200,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.CENTER
+                  }
+                  windowManager.addView(crosshairView, params)
+              }
+          
+              private fun hideCrosshair() {
+                  crosshairView?.let {
+                      windowManager.removeView(it)
+                      crosshairView = null
+                  }
+              }
+          
+              private fun updateStats() {
+                  val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+                  val mi = ActivityManager.MemoryInfo()
+                  am.getMemoryInfo(mi)
+                  val usedPct = if (mi.totalMem > 0) ((mi.totalMem - mi.availMem) * 100 / mi.totalMem) else 0
+                  val tv = sidebarView.findViewById<TextView>(R.id.tvOverlayStats)
+                  tv.text = "RAM: ${usedPct}% | BAT: ${batteryPct}% | ${batteryTempC}°C"
+              }
+          
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacks(statsRunnable)
+                  try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+                  hideCrosshair()
+                  if (::sidebarView.isInitialized) {
+                      try { windowManager.removeView(sidebarView) } catch (_: Exception) {}
+                  }
+              }
+          }
+          GA_EOF
+          mkdir -p app/src/main/res/drawable
+          cat << 'GA_EOF' > app/src/main/res/drawable/bg_chip.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#21262D" />
+              <stroke android:width="1dp" android:color="#30363D" />
+              <corners android:radius="12dp" />
+          </shape>
+          GA_EOF
+          mkdir -p app/src/main/res/drawable
+          cat << 'GA_EOF' > app/src/main/res/drawable/bg_handle.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#CC00E5FF" />
+              <corners
+                  android:topRightRadius="10dp"
+                  android:bottomRightRadius="10dp" />
+          </shape>
+          GA_EOF
+          mkdir -p app/src/main/res/drawable
+          cat << 'GA_EOF' > app/src/main/res/drawable/bg_panel.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#EB0D1117" />
+              <stroke android:width="1.5dp" android:color="#8000E5FF" />
+              <corners android:radius="18dp" />
+          </shape>
+          GA_EOF
+          mkdir -p app/src/main/res/drawable
+          cat << 'GA_EOF' > app/src/main/res/drawable/ic_launcher_background.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#0D1117" />
+          </shape>
+          GA_EOF
+          mkdir -p app/src/main/res/drawable
+          cat << 'GA_EOF' > app/src/main/res/drawable/ic_launcher_foreground.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#00E5FF"
+                  android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z M54,36 A18,18 0 1,1 54,72 A18,18 0 1,1 54,36 Z" />
+              <path
+                  android:fillColor="#00E676"
+                  android:pathData="M51,18 h6 v20 h-6 z M51,70 h6 v20 h-6 z M18,51 h20 v6 h-20 z M70,51 h20 v6 h-20 z" />
+          </vector>
+          GA_EOF
+          mkdir -p app/src/main/res/layout
+          cat << 'GA_EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/bg_dark"
+              android:fillViewport="true">
+          
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="20dp">
+          
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="GAME ASSISTANT PRO"
+                      android:textColor="@color/accent_cyan"
+                      android:textSize="22sp"
+                      android:textStyle="bold"
+                      android:letterSpacing="0.08" />
+          
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="4dp"
+                      android:text="Floating Sidebar • Commands Mode • EM / Aim Assistant"
+                      android:textColor="@color/text_secondary"
+                      android:textSize="13sp" />
+          
+                  <!-- Status Card -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:background="@drawable/bg_panel"
+                      android:orientation="vertical"
+                      android:padding="16dp">
+          
+                      <TextView
+                          android:id="@+id/tvStats"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="RAM: --  |  Battery: --%  |  Temp: --°C"
+                          android:textColor="@color/text_primary"
+                          android:textSize="14sp"
+                          android:textStyle="bold" />
+          
+                      <TextView
+                          android:id="@+id/tvPermissionStatus"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="8dp"
+                          android:text="Overlay permission: Checking..."
+                          android:textColor="@color/text_secondary"
+                          android:textSize="12sp" />
+                  </LinearLayout>
+          
+                  <!-- Primary Actions -->
+                  <Button
+                      android:id="@+id/btnStartOverlay"
+                      android:layout_width="match_parent"
+                      android:layout_height="54dp"
+                      android:layout_marginTop="20dp"
+                      android:backgroundTint="@color/accent_cyan"
+                      android:text="START GAME ASSISTANT"
+                      android:textColor="#0D1117"
+                      android:textStyle="bold" />
+          
+                  <Button
+                      android:id="@+id/btnStopOverlay"
+                      android:layout_width="match_parent"
+                      android:layout_height="48dp"
+                      android:layout_marginTop="10dp"
+                      android:backgroundTint="@color/surface_dark"
+                      android:text="STOP OVERLAY"
+                      android:textColor="@color/accent_red" />
+          
+                  <!-- Permissions Section -->
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="24dp"
+                      android:text="PERMISSIONS (ONE-TIME SETUP)"
+                      android:textColor="@color/text_secondary"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+          
+                  <Button
+                      android:id="@+id/btnPermOverlay"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="@color/surface_dark"
+                      android:text="Allow Display Over Other Apps"
+                      android:textColor="@color/text_primary" />
+          
+                  <Button
+                      android:id="@+id/btnPermDnd"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:backgroundTint="@color/surface_dark"
+                      android:text="Allow Do Not Disturb (Commands Mode)"
+                      android:textColor="@color/text_primary" />
+          
+                  <Button
+                      android:id="@+id/btnPermWriteSettings"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:backgroundTint="@color/surface_dark"
+                      android:text="Allow Brightness Control"
+                      android:textColor="@color/text_primary" />
+          
+                  <!-- EM / Aim Assistant Controls -->
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="24dp"
+                      android:text="EM / AIM ASSISTANT CROSSHAIR"
+                      android:textColor="@color/text_secondary"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+          
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:background="@drawable/bg_panel"
+                      android:orientation="vertical"
+                      android:padding="16dp">
+          
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Crosshair Size"
+                          android:textColor="@color/text_primary"
+                          android:textSize="13sp" />
+          
+                      <SeekBar
+                          android:id="@+id/seekCrosshairSize"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:max="60"
+                          android:progress="24" />
+          
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:orientation="horizontal">
+          
+                          <Button
+                              android:id="@+id/btnStyleCross"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:layout_marginEnd="4dp"
+                              android:backgroundTint="#21262D"
+                              android:text="Cross"
+                              android:textColor="@color/accent_cyan" />
+          
+                          <Button
+                              android:id="@+id/btnStyleDot"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:layout_marginHorizontal="4dp"
+                              android:backgroundTint="#21262D"
+                              android:text="Dot"
+                              android:textColor="@color/accent_green" />
+          
+                          <Button
+                              android:id="@+id/btnStyleCircle"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:layout_marginStart="4dp"
+                              android:backgroundTint="#21262D"
+                              android:text="Circle"
+                              android:textColor="@color/accent_orange" />
+                      </LinearLayout>
+                  </LinearLayout>
+              </LinearLayout>
+          </ScrollView>
+          GA_EOF
+          mkdir -p app/src/main/res/layout
+          cat << 'GA_EOF' > app/src/main/res/layout/overlay_sidebar.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:orientation="horizontal"
+              android:gravity="center_vertical">
+          
+              <!-- Collapsible Edge Handle (Oppo / Realme style) -->
+              <View
+                  android:id="@+id/edgeHandle"
+                  android:layout_width="10dp"
+                  android:layout_height="68dp"
+                  android:background="@drawable/bg_handle" />
+          
+              <!-- Expanded Game Assistant Panel -->
+              <LinearLayout
+                  android:id="@+id/panelContainer"
+                  android:layout_width="230dp"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="6dp"
+                  android:background="@drawable/bg_panel"
+                  android:orientation="vertical"
+                  android:padding="12dp"
+                  android:visibility="gone">
+          
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal"
+                      android:gravity="center_vertical">
+          
+                      <TextView
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:text="GAME ASSISTANT"
+                          android:textColor="@color/accent_cyan"
+                          android:textSize="11sp"
+                          android:textStyle="bold" />
+          
+                      <TextView
+                          android:id="@+id/btnClosePanel"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:paddingHorizontal="8dp"
+                          android:text="✕"
+                          android:textColor="@color/text_secondary"
+                          android:textSize="14sp" />
+                  </LinearLayout>
+          
+                  <TextView
+                      android:id="@+id/tvOverlayStats"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="4dp"
+                      android:text="RAM: --% | BAT: --% | --°C"
+                      android:textColor="@color/text_primary"
+                      android:textSize="11sp" />
+          
+                  <!-- Performance Mode Cycle -->
+                  <TextView
+                      android:id="@+id/btnPerfMode"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="10dp"
+                      android:background="@drawable/bg_chip"
+                      android:gravity="center"
+                      android:padding="8dp"
+                      android:text="MODE: PRO GAMER"
+                      android:textColor="@color/accent_orange"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+          
+                  <!-- Commands Mode Row -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:orientation="horizontal">
+          
+                      <TextView
+                          android:id="@+id/btnToggleDnd"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:layout_marginEnd="4dp"
+                          android:background="@drawable/bg_chip"
+                          android:gravity="center"
+                          android:padding="8dp"
+                          android:text="DND: OFF"
+                          android:textColor="@color/text_primary"
+                          android:textSize="11sp" />
+          
+                      <TextView
+                          android:id="@+id/btnToggleBright"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:layout_marginStart="4dp"
+                          android:background="@drawable/bg_chip"
+                          android:gravity="center"
+                          android:padding="8dp"
+                          android:text="MAX BR"
+                          android:textColor="@color/text_primary"
+                          android:textSize="11sp" />
+                  </LinearLayout>
+          
+                  <!-- EM / Aim Assistant Row -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:orientation="horizontal">
+          
+                      <TextView
+                          android:id="@+id/btnToggleAim"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:layout_marginEnd="4dp"
+                          android:background="@drawable/bg_chip"
+                          android:gravity="center"
+                          android:padding="8dp"
+                          android:text="AIM: OFF"
+                          android:textColor="@color/accent_green"
+                          android:textSize="11sp" />
+          
+                      <TextView
+                          android:id="@+id/btnCycleAimStyle"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:layout_marginStart="4dp"
+                          android:background="@drawable/bg_chip"
+                          android:gravity="center"
+                          android:padding="8dp"
+                          android:text="STYLE"
+                          android:textColor="@color/text_primary"
+                          android:textSize="11sp" />
+                  </LinearLayout>
+          
+                  <TextView
+                      android:id="@+id/btnQuickCommand"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:background="@drawable/bg_chip"
+                      android:gravity="center"
+                      android:padding="8dp"
+                      android:text="COMMANDS: BOOST &amp; CLEAN"
+                      android:textColor="@color/accent_cyan"
+                      android:textSize="11sp" />
+          
+                  <TextView
+                      android:id="@+id/btnExitOverlay"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:gravity="center"
+                      android:padding="4dp"
+                      android:text="Stop Assistant"
+                      android:textColor="@color/accent_red"
+                      android:textSize="11sp" />
+              </LinearLayout>
+          </LinearLayout>
+          GA_EOF
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat << 'GA_EOF' > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          GA_EOF
+          mkdir -p app/src/main/res/values
+          cat << 'GA_EOF' > app/src/main/res/values/colors.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg_dark">#0D1117</color>
+              <color name="surface_dark">#161B22</color>
+              <color name="accent_cyan">#00E5FF</color>
+              <color name="accent_green">#00E676</color>
+              <color name="accent_orange">#FF9100</color>
+              <color name="accent_red">#FF5252</color>
+              <color name="text_primary">#F0F6FC</color>
+              <color name="text_secondary">#8B949E</color>
+          </resources>
+          GA_EOF
+          mkdir -p app/src/main/res/values
+          cat << 'GA_EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Game Assistant Pro</string>
+              <string name="overlay_channel_name">Game Assistant Overlay</string>
+          </resources>
+          GA_EOF
+          mkdir -p app/src/main/res/values
+          cat << 'GA_EOF' > app/src/main/res/values/themes.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.GameAssistantPro" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="android:windowBackground">@color/bg_dark</item>
+                  <item name="android:statusBarColor">@color/bg_dark</item>
+                  <item name="colorPrimary">@color/accent_cyan</item>
+                  <item name="colorSecondary">@color/accent_green</item>
+              </style>
+          </resources>
+          GA_EOF
+
+      - name: Build Universal APK (all ABIs)
+        run: gradle assembleDebug
+
+      - name: Upload Universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameAssistantPro-universal-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
